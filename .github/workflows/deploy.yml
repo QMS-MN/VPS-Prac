@@ -37,7 +37,7 @@ jobs:
           if [ -n "${VPS_TARGET_DIR}" ]; then
             REMOTE_DIR="${VPS_TARGET_DIR}"
           else
-            REMOTE_DIR='~/app'
+            REMOTE_DIR='~/gittest'
           fi
 
           install -m 700 -d ~/.ssh
