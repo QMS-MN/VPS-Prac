@@ -2,7 +2,7 @@ name: Deploy Python files to VPS
 
 on:
   push:
-    branches: [main]
+    branches: main
 
 permissions:
   contents: read
