@@ -1,0 +1,291 @@
+CI/CD PLAN
+Build a complete CI/CD pipeline for a Next.js + Node.js application
+using GitHub Actions and deploy it to a VPS
+
+This workspace is a small practice repo (VPS-Prac: static HTML, Python files,
+and a hello-world GitHub Actions workflow). There is no Next.js or Node app
+here yet. This plan is the full path from that starting point to a production
+pipeline: test and build on GitHub Actions, then deploy to a VPS over SSH
+with Nginx and PM2.
+
+
+TARGET SETUP
+============
+
+Two processes on one VPS, fronted by Nginx:
+
+  Piece     Role                                                    Port
+  -----     ----                                                    ----
+  Next.js   UI, built with next build and run with next start       3000
+  Node API  Express (or similar) REST API                           4000
+  Nginx     HTTPS, routes / to Next.js and /api to the Node API     80 / 443
+  PM2       Keeps both processes running and restarts them          —
+
+Git flow:
+
+- Pull requests run CI only (lint, test, build). They do not deploy.
+- A push to main runs CI, then deploys to production.
+- A push to develop deploys to a staging directory on the same VPS
+  (optional, same workflow with a different path and PM2 app name).
+
+Deploy method: GitHub Actions SSHs into the VPS, uploads the built artifact,
+installs production dependencies, and reloads PM2. The VPS never needs a
+GitHub login.
+
+
+PHASE 1 — APP LAYOUT
+====================
+
+Use one repository with two packages:
+
+  /
+  ├── apps/
+  │   ├── web/          # Next.js (App Router)
+  │   └── api/          # Node.js API
+  ├── .github/workflows/
+  │   ├── ci.yml
+  │   └── deploy.yml
+  ├── deploy/
+  │   ├── ecosystem.config.cjs   # PM2
+  │   └── nginx.conf             # site config, copied once during server setup
+  └── package.json               # npm workspaces
+
+Root package.json scripts the pipeline will call:
+
+- lint   — ESLint in both apps
+- test   — API tests plus any web unit tests
+- build  — next build for the web app
+- start  — not used in CI; PM2 starts each app on the server
+
+The API reads config from environment variables only (PORT, DATABASE_URL,
+JWT_SECRET). Next.js public values use NEXT_PUBLIC_*. Secrets stay on the
+VPS in /var/www/app/.env and are never committed.
+
+
+PHASE 2 — ONE-TIME VPS SETUP
+============================
+
+Do this once over SSH, before the first deploy.
+
+1. Install Node.js 22 LTS, Nginx, and PM2 (npm i -g pm2), then pm2 startup
+   so processes survive reboot.
+2. Create a deploy user (for example deploy) with write access only to
+   /var/www/app. Do not deploy as root.
+3. Create /var/www/app and /var/www/app-staging.
+4. Put production env files on the server:
+   /var/www/app/.env
+   /var/www/app/apps/web/.env.production
+   The workflow will not overwrite these.
+5. Add the Nginx site: / proxies to 127.0.0.1:3000, /api/ proxies to
+   127.0.0.1:4000. Issue a certificate with Certbot.
+6. Open ports 22, 80, and 443 only. App ports stay on localhost.
+7. On your machine, generate an ed25519 deploy key. Append the public key
+   to /home/deploy/.ssh/authorized_keys. The private key becomes the
+   VPS_SSH_KEY GitHub secret.
+
+
+PHASE 3 — GITHUB CONFIGURATION
+==============================
+
+Repository secrets:
+
+  Secret        Value
+  ------        -----
+  VPS_HOST      Server IP or hostname
+  VPS_USER      deploy
+  VPS_SSH_KEY   Private key (full PEM, including header and footer)
+  VPS_PORT      22, if you keep the default
+
+Environments in the repo settings:
+
+- production — required reviewer optional; used by the main deploy job
+- staging    — used by the develop deploy job
+
+No database passwords or API keys go into GitHub. Those live only in the
+server .env.
+
+
+PHASE 4 — CI WORKFLOW
+=====================
+
+File: .github/workflows/ci.yml
+
+Triggers: pull_request to main and develop, and push to those branches.
+
+Jobs, in order, on ubuntu-latest:
+
+1. Checkout and set up Node 22 with npm cache.
+2. Install with npm ci from the lockfile.
+3. Lint.
+4. Test.
+5. Build the Next.js app (npm run build -w apps/web).
+6. Upload artifact named web-build containing:
+   - apps/web/.next
+   - apps/web/public
+   - apps/web/package.json
+   - the API source (apps/api)
+
+The API is plain Node and does not need a compile step unless you use
+TypeScript. If you do, compile it in this job and upload apps/api/dist
+instead of source.
+
+CI must pass before deploy starts. The deploy workflow uses workflow_run
+after CI on push, or you keep both jobs in one file with deploy set to
+needs: build. One file is simpler.
+
+Shape of .github/workflows/ci.yml:
+
+  name: CI
+
+  on:
+    pull_request:
+      branches: [main, develop]
+    push:
+      branches: [main, develop]
+
+  jobs:
+    verify:
+      runs-on: ubuntu-latest
+      steps:
+        - uses: actions/checkout@v4
+        - uses: actions/setup-node@v4
+          with:
+            node-version: 22
+            cache: npm
+        - run: npm ci
+        - run: npm run lint
+        - run: npm run test
+        - run: npm run build -w apps/web
+        - uses: actions/upload-artifact@v4
+          with:
+            name: release
+            path: |
+              apps/web/.next
+              apps/web/public
+              apps/web/package.json
+              apps/api
+              package.json
+              package-lock.json
+              deploy/ecosystem.config.cjs
+
+
+PHASE 5 — DEPLOY WORKFLOW
+=========================
+
+Same file, job deploy, with needs: verify and:
+
+  if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
+  environment: ${{ github.ref == 'refs/heads/main' && 'production' || 'staging' }}
+
+Steps:
+
+1. Download the release artifact.
+2. Pack it as release.tgz.
+3. Copy it to the VPS with scp (appleboy/scp-action or the built-in SSH client).
+4. Run a remote script over SSH:
+
+  set -euo pipefail
+  APP_DIR=/var/www/app          # /var/www/app-staging on develop
+  RELEASE=/var/www/releases/$(date +%Y%m%d%H%M%S)
+  mkdir -p "$RELEASE"
+  tar -xzf /tmp/release.tgz -C "$RELEASE"
+  cd "$RELEASE"
+  npm ci --omit=dev
+  # keep the server-owned env files; do not extract over them
+  ln -sfn /var/www/app/.env "$RELEASE/.env"
+  ln -sfn "$RELEASE" /var/www/app/current
+  cd /var/www/app/current
+  pm2 startOrReload deploy/ecosystem.config.cjs --update-env
+  pm2 save
+
+5. Health check from the runner:
+   curl -fsS https://your-domain/api/health
+   If it fails, the job fails and the previous release directory is still
+   on disk for rollback.
+
+PM2 file deploy/ecosystem.config.cjs:
+
+  module.exports = {
+    apps: [
+      {
+        name: "web",
+        cwd: "/var/www/app/current/apps/web",
+        script: "node_modules/next/dist/bin/next",
+        args: "start -p 3000",
+        env: { NODE_ENV: "production" },
+      },
+      {
+        name: "api",
+        cwd: "/var/www/app/current/apps/api",
+        script: "src/server.js",
+        env: { NODE_ENV: "production", PORT: 4000 },
+      },
+    ],
+  };
+
+Keep the last five release folders and delete older ones at the end of a
+successful deploy. Rollback is:
+
+  ln -sfn /var/www/releases/<previous> /var/www/app/current && pm2 startOrReload ...
+
+
+PHASE 6 — NGINX
+===============
+
+One site file, installed during Phase 2 and left alone by deploys:
+
+- location /api/ → proxy_pass http://127.0.0.1:4000
+  with Host, X-Real-IP, and X-Forwarded-Proto
+- location / → proxy_pass http://127.0.0.1:3000
+  with the same headers plus Upgrade and Connection so Next.js can use streaming
+- Certbot manages the listen 443 ssl block
+
+The API should expose GET /api/health returning 200 and { "ok": true } with
+no auth. That is the only URL the pipeline curls.
+
+
+PHASE 7 — WHAT EACH EVENT DOES
+==============================
+
+  Event                Lint / test / build    Deploy
+  -----                -------------------    ------
+  Pull request         Yes                    No
+  Push to develop      Yes                    Staging directory + staging PM2 apps
+  Push to main         Yes                    Production directory + production PM2 apps
+  Health check fails   Job red                Previous current symlink can be
+                                              restored from the prior release folder
+
+
+PHASE 8 — HARDENING AFTER THE FIRST GREEN DEPLOY
+=================================================
+
+- Protect main: require the CI check and one review before merge.
+- Turn on GitHub Actions concurrency for the deploy job
+  (group: deploy-production, cancel-in-progress: false) so two pushes
+  cannot deploy at the same time.
+- Add a permissions block with contents: read only.
+- Pin third-party actions to a commit SHA when you add any
+  (appleboy/ssh-action, appleboy/scp-action).
+- Log deploy time, commit SHA, and health-check result.
+  PM2 already keeps app logs in ~/.pm2/logs.
+- Confirm a bad build never reaches the VPS: break a test on a branch
+  and check that deploy is skipped.
+
+
+ORDER OF WORK
+=============
+
+1. Scaffold apps/web and apps/api with workspaces, health route, lint,
+   and one test.
+2. Prepare the VPS (user, Node, PM2, Nginx, TLS, .env).
+3. Add GitHub secrets and the production environment.
+4. Add ci.yml and confirm a pull request goes green without deploying.
+5. Add the deploy job, push to main, and confirm https://your-domain
+   and https://your-domain/api/health.
+6. Add the release-folder symlink and the rollback command.
+7. Add branch protection.
+
+Next implementation step (when requested): build this in VPS-Prac —
+the Next.js app, the Node API, the workflow files, the PM2 config, and
+the Nginx site file. Needed inputs: the domain, and whether staging on
+develop is required as well as production on main.

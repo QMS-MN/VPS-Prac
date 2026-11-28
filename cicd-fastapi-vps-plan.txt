@@ -1,0 +1,407 @@
+CI/CD PLAN
+Build a complete CI/CD pipeline for a Python FastAPI application
+using GitHub Actions and deploy it to a VPS
+
+This workspace is a small practice repo (VPS-Prac: static HTML, Python OOP
+files, and a hello-world GitHub Actions workflow). There is no FastAPI app
+here yet. This plan is the full path from that starting point to a production
+pipeline: test and package on GitHub Actions, then deploy to a VPS over SSH
+with Nginx, Gunicorn, and systemd.
+
+
+TARGET SETUP
+============
+
+One Python service on the VPS, fronted by Nginx:
+
+  Piece      Role                                                         Port
+  -----      ----                                                         ----
+  FastAPI    API app (Uvicorn worker class under Gunicorn)                8000
+  Gunicorn   Process manager: multiple workers, graceful reload           8000
+  systemd    Starts Gunicorn on boot and restarts it after each deploy    —
+  Nginx      HTTPS termination, reverse proxy to the app                  80 / 443
+
+Git flow:
+
+- Pull requests run CI only (lint, test, package check). They do not deploy.
+- A push to main runs CI, then deploys to production.
+- A push to develop deploys to a staging directory and a staging systemd
+  unit on the same VPS (optional, same workflow with a different path).
+
+Deploy method: GitHub Actions SSHs into the VPS, uploads a release tarball,
+creates a fresh virtualenv for that release, points a "current" symlink at
+it, and restarts the systemd service. The VPS never needs a GitHub login.
+Secrets stay in a server-owned EnvironmentFile and are never committed.
+
+
+PHASE 1 — APP LAYOUT
+====================
+
+Use one repository with a single installable package:
+
+  /
+  ├── app/
+  │   ├── __init__.py
+  │   ├── main.py            # FastAPI() instance, include routers
+  │   ├── config.py          # settings from environment variables
+  │   ├── routers/
+  │   │   └── health.py      # GET /health
+  │   └── ...
+  ├── tests/
+  │   ├── test_health.py
+  │   └── ...
+  ├── deploy/
+  │   ├── fastapi.service    # systemd unit
+  │   └── nginx.conf         # site config, copied once during server setup
+  ├── .github/workflows/
+  │   └── ci.yml             # verify + deploy jobs
+  ├── requirements.txt       # pinned production dependencies
+  ├── requirements-dev.txt   # -r requirements.txt plus pytest, ruff, httpx
+  ├── pyproject.toml         # optional: project metadata, ruff, pytest config
+  └── .env.example           # names only, no real secrets
+
+App entry point used by Gunicorn:
+
+  app.main:app
+
+Required scripts and tools the pipeline calls:
+
+- ruff check .          lint
+- ruff format --check . format check
+- pytest                tests, including one test that hits /health
+- pip install -r requirements.txt   production install on the VPS
+
+Config comes from environment variables only (APP_ENV, DATABASE_URL,
+SECRET_KEY, CORS_ORIGINS). Read them in app/config.py with pydantic-settings
+or os.environ. Commit .env.example. The real env file lives on the VPS at
+/etc/fastapi/app.env and is never uploaded by the workflow.
+
+Health route, no auth:
+
+  GET /health  ->  200  {"ok": true}
+
+That is the only URL the pipeline curls after deploy.
+
+
+PHASE 2 — ONE-TIME VPS SETUP
+============================
+
+Do this once over SSH, before the first deploy.
+
+1. Install system packages:
+   python3, python3-venv, python3-pip, nginx
+   Use the distro Python 3.11 or 3.12. Match that version in GitHub Actions.
+2. Create a service user with no login shell and no home write beyond the
+   app directory:
+     sudo useradd --system --create-home --home-dir /var/www/fastapi --shell /usr/sbin/nologin fastapi
+   Do not run the app as root.
+3. Create directories:
+     /var/www/fastapi/releases
+     /var/www/fastapi/current          (symlink, created by the first deploy)
+     /var/www/fastapi-staging/releases (only if you use develop)
+4. Create the env file, owned by root, readable by the fastapi group:
+     sudo mkdir -p /etc/fastapi
+     sudo touch /etc/fastapi/app.env
+     sudo chown root:fastapi /etc/fastapi/app.env
+     sudo chmod 640 /etc/fastapi/app.env
+   Example contents:
+     APP_ENV=production
+     DATABASE_URL=postgresql://...
+     SECRET_KEY=...
+     CORS_ORIGINS=https://your-domain
+   The workflow will not overwrite this file.
+5. Install the systemd unit from deploy/fastapi.service (see Phase 5) and run:
+     sudo systemctl daemon-reload
+     sudo systemctl enable fastapi
+6. Install the Nginx site: / proxies to 127.0.0.1:8000. Issue a certificate
+   with Certbot. Leave this file alone on later deploys.
+7. Open ports 22, 80, and 443 only. Port 8000 stays on localhost.
+8. Create a deploy user (for example deploy) that can write
+   /var/www/fastapi/releases and restart the service without a full root
+   shell. Grant only these sudoers rules:
+     deploy ALL=(root) NOPASSWD: /bin/systemctl restart fastapi, /bin/systemctl is-active fastapi
+   Staging adds the same two commands for fastapi-staging.
+9. On your machine, generate an ed25519 deploy key. Append the public key
+   to /home/deploy/.ssh/authorized_keys. The private key becomes the
+   VPS_SSH_KEY GitHub secret.
+
+
+PHASE 3 — GITHUB CONFIGURATION
+==============================
+
+Repository secrets:
+
+  Secret        Value
+  ------        -----
+  VPS_HOST      Server IP or hostname
+  VPS_USER      deploy
+  VPS_SSH_KEY   Private key (full PEM, including header and footer)
+  VPS_PORT      22, if you keep the default
+
+Environments in the repo settings:
+
+- production — used by the main deploy job
+- staging    — used by the develop deploy job
+
+No database passwords, SECRET_KEY, or API keys go into GitHub. Those live
+only in /etc/fastapi/app.env.
+
+Python version: pin 3.12 in both the workflow (actions/setup-python) and
+on the VPS so the virtualenv built during deploy matches what CI tested.
+Gunicorn and the app are installed on the VPS inside each release's
+virtualenv. CI does not upload a virtualenv; it uploads source plus
+requirements.txt, and the server creates .venv.
+
+
+PHASE 4 — CI WORKFLOW
+=====================
+
+File: .github/workflows/ci.yml
+
+Triggers: pull_request to main and develop, and push to those branches.
+
+Jobs, in order, on ubuntu-latest:
+
+1. Checkout the repo.
+2. Set up Python 3.12 with pip cache keyed on requirements*.txt.
+3. Create a venv and install dev requirements:
+     python -m pip install --upgrade pip
+     pip install -r requirements-dev.txt
+4. Lint:    ruff check .
+5. Format:  ruff format --check .
+6. Test:    pytest
+   Use httpx.AsyncClient or TestClient against the FastAPI app so /health
+   and the main routes run in-process. No database is required for the
+   health test. If later tests need Postgres, add a service container
+   and point DATABASE_URL at it. Do not add that until a test needs it.
+7. Compile check: python -m compileall -q app
+8. Upload a release artifact containing only what production needs:
+     app/
+     requirements.txt
+     deploy/fastapi.service
+
+CI must pass before deploy starts. Keep verify and deploy in one file.
+The deploy job uses needs: verify.
+
+Shape of .github/workflows/ci.yml:
+
+  name: CI
+
+  on:
+    pull_request:
+      branches: [main, develop]
+    push:
+      branches: [main, develop]
+
+  permissions:
+    contents: read
+
+  jobs:
+    verify:
+      runs-on: ubuntu-latest
+      steps:
+        - uses: actions/checkout@v4
+        - uses: actions/setup-python@v5
+          with:
+            python-version: "3.12"
+            cache: pip
+            cache-dependency-path: |
+              requirements.txt
+              requirements-dev.txt
+        - run: |
+            python -m pip install --upgrade pip
+            pip install -r requirements-dev.txt
+        - run: ruff check .
+        - run: ruff format --check .
+        - run: pytest
+        - run: python -m compileall -q app
+        - uses: actions/upload-artifact@v4
+          if: github.event_name == 'push'
+          with:
+            name: release
+            path: |
+              app
+              requirements.txt
+              deploy/fastapi.service
+
+
+PHASE 5 — DEPLOY WORKFLOW
+=========================
+
+Same file, job deploy:
+
+  needs: verify
+  if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
+  environment: ${{ github.ref == 'refs/heads/main' && 'production' || 'staging' }}
+  runs-on: ubuntu-latest
+  concurrency:
+    group: deploy-${{ github.ref }}
+    cancel-in-progress: false
+
+Steps:
+
+1. Download the release artifact.
+2. Pack it as release.tgz.
+3. Copy it to the VPS with scp into /tmp/release.tgz.
+4. Run a remote script over SSH. Production path shown; develop uses
+   /var/www/fastapi-staging and systemctl restart fastapi-staging.
+
+  set -euo pipefail
+  BASE=/var/www/fastapi
+  RELEASE="$BASE/releases/$(date +%Y%m%d%H%M%S)"
+  mkdir -p "$RELEASE"
+  tar -xzf /tmp/release.tgz -C "$RELEASE"
+  python3 -m venv "$RELEASE/.venv"
+  "$RELEASE/.venv/bin/pip" install --upgrade pip
+  "$RELEASE/.venv/bin/pip" install -r "$RELEASE/requirements.txt"
+  ln -sfn "$RELEASE" "$BASE/current"
+  sudo systemctl restart fastapi
+  sudo systemctl is-active --quiet fastapi
+
+5. Health check from the runner:
+     curl -fsS https://your-domain/health
+   If it fails, the job fails. The previous release directory is still
+   on disk. Roll back by repointing the symlink and restarting:
+
+     ln -sfn /var/www/fastapi/releases/<previous> /var/www/fastapi/current
+     sudo systemctl restart fastapi
+
+6. After a successful health check, delete release folders older than the
+   last five so the disk does not fill up.
+
+systemd unit deploy/fastapi.service:
+
+  [Unit]
+  Description=FastAPI (Gunicorn)
+  After=network.target
+
+  [Service]
+  User=fastapi
+  Group=fastapi
+  WorkingDirectory=/var/www/fastapi/current
+  EnvironmentFile=/etc/fastapi/app.env
+  ExecStart=/var/www/fastapi/current/.venv/bin/gunicorn app.main:app \
+      --workers 2 \
+      --worker-class uvicorn.workers.UvicornWorker \
+      --bind 127.0.0.1:8000 \
+      --timeout 60 \
+      --graceful-timeout 30 \
+      --access-logfile - \
+      --error-logfile -
+  Restart=always
+  RestartSec=3
+
+  [Install]
+  WantedBy=multi-user.target
+
+Worker count: start at 2. Raise it to (2 x CPU cores) + 1 only after you
+measure CPU on the VPS. --bind stays on 127.0.0.1 so the app is not
+reachable except through Nginx.
+
+requirements.txt must include at least:
+
+  fastapi
+  uvicorn
+  gunicorn
+  pydantic-settings
+
+Pin every dependency to the version CI installed (pip freeze from a clean
+venv, then keep the direct dependencies pinned). A floating requirements.txt
+makes the VPS install a different tree than the one pytest ran against.
+
+
+PHASE 6 — NGINX
+===============
+
+One site file, installed during Phase 2 and left alone by deploys:
+
+- server_name your-domain
+- listen 80; Certbot adds listen 443 ssl and the certificate paths
+- client_max_body_size sized for your largest upload (default 1m is fine
+  for a JSON API; raise it if you accept files)
+- location / proxies to http://127.0.0.1:8000 with:
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+  The Upgrade headers matter if you add WebSockets later. They are harmless
+  for normal HTTP routes.
+- proxy_read_timeout 60s, matching the Gunicorn timeout
+
+Trust the proxy inside FastAPI so request.client and the scheme come from
+X-Forwarded-* headers that Nginx set:
+
+  app = FastAPI()
+  # proxy_headers=True, forwarded_allow_ips="127.0.0.1" on the Gunicorn
+  # Uvicorn worker, or configure ProxyHeadersMiddleware for 127.0.0.1 only.
+
+Do not set forwarded_allow_ips to "*". Only localhost (Nginx) may supply
+forwarded headers.
+
+Reload Nginx once when the site file changes:
+
+  sudo nginx -t && sudo systemctl reload nginx
+
+
+PHASE 7 — WHAT EACH EVENT DOES
+==============================
+
+  Event                Lint / test / compile    Deploy
+  -----                ---------------------    ------
+  Pull request         Yes                      No
+  Push to develop      Yes                      Staging directory + fastapi-staging
+  Push to main         Yes                      Production directory + fastapi
+  Health check fails   Job red                  Previous current symlink can be
+                                                restored from the prior release folder
+
+
+PHASE 8 — HARDENING AFTER THE FIRST GREEN DEPLOY
+=================================================
+
+- Protect main: require the CI check and one review before merge.
+- Keep concurrency on the deploy job so two pushes cannot unpack into
+  releases/ and flip the symlink at the same time.
+- permissions: contents: read is the whole token the workflow needs.
+- Pin third-party actions to a commit SHA when you add any
+  (appleboy/ssh-action, appleboy/scp-action).
+- Log the deployed git SHA. Write it into the tarball as REVISION during
+  the pack step and have the health route include it, or print it in the
+  SSH script. systemd logs are in journalctl -u fastapi -n 100 --no-pager.
+- Confirm a bad build never reaches the VPS: break a test on a branch and
+  check that the deploy job is skipped.
+- Back up /etc/fastapi/app.env outside the release folders. A deploy must
+  not replace it.
+- If the app uses Alembic, run migrations in the SSH script after the
+  venv install and before systemctl restart, with the env file sourced:
+    set -a && source /etc/fastapi/app.env && set +a
+    "$RELEASE/.venv/bin/alembic" upgrade head
+  Take a database backup before the first migration you run from CI.
+  Skip Alembic until the app actually has models.
+
+
+ORDER OF WORK
+=============
+
+1. Scaffold the FastAPI package: app/main.py, app/config.py, GET /health,
+   requirements.txt, requirements-dev.txt, and tests/test_health.py.
+2. Run ruff and pytest locally until both pass.
+3. Prepare the VPS: fastapi user, directories, Python 3.12, /etc/fastapi/app.env,
+   systemd unit, Nginx, TLS, deploy user, and the SSH key.
+4. Add GitHub secrets and the production environment.
+5. Add ci.yml with the verify job only. Open a pull request and confirm
+   it goes green and does not deploy.
+6. Add the deploy job. Push to main. Confirm:
+     systemctl is-active fastapi
+     curl -fsS https://your-domain/health
+7. Deploy a second time and confirm the current symlink moved to a new
+   release folder and the previous folder is still available for rollback.
+8. Add branch protection on main.
+
+Next implementation step (when requested): build this in VPS-Prac — the
+FastAPI app, tests, requirements files, systemd unit, Nginx site file,
+and the GitHub Actions workflow. Needed inputs: the domain, the Python
+version already installed on the VPS, and whether staging on develop is
+required as well as production on main.
